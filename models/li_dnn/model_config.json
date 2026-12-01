@@ -1,0 +1,50 @@
+{
+  "model_name": "Lithium Voltage DNN",
+  "version": "V7",
+  "dataset": "Li_pairs_v7.csv",
+  "target": "average_voltage",
+  "working_ion": "Li",
+  "seed": 21,
+  "architecture": [
+    250,
+    60,
+    30,
+    1
+  ],
+  "input_descriptors": 645,
+  "selected_features": 250,
+  "activation": "swish",
+  "optimizer": "AdamW",
+  "learning_rate": 0.001079497279121668,
+  "dropout_1": 0.3016134326628763,
+  "dropout_2": 0.18396734094687225,
+  "l2": 0.0000075019057840807145,
+  "weight_decay": 0.0001,
+  "batch_size": 16,
+  "max_epochs": 400,
+  "early_stopping_patience": 30,
+  "reduce_lr_patience": 10,
+  "reduce_lr_factor": 0.5,
+  "minimum_learning_rate": 0.000001,
+  "loss": {
+    "MAE_weight": 0.7,
+    "MSE_weight": 0.3
+  },
+  "preprocessing": {
+    "imputation": "median",
+    "scaling": "StandardScaler",
+    "feature_selection": "mutual_information"
+  },
+  "sample_weights": {
+    "0_to_1V": 2.5,
+    "1_to_2V": 1.8,
+    "2_to_5V": 1.0,
+    "5_to_6V": 1.3,
+    "normalize": true
+  },
+  "training_domain": {
+    "minimum_inclusive": 0,
+    "maximum_exclusive": 6
+  },
+  "ensemble": false
+}

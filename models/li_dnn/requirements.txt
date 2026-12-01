@@ -1,0 +1,15 @@
+tensorflow==2.22.0rc0
+keras-nightly==3.16.0.dev2026093004
+numpy==2.4.3
+pandas==2.3.3
+scikit-learn==1.9.0
+joblib==1.5.3
+pymatgen==2026.5.4
+pymatgen-core==2026.8.30
+pymatgen-io-validation==0.1.4
+matminer==0.10.1
+shap==0.54.1
+matplotlib==3.10.8
+seaborn==0.13.2
+notebook==7.6.5
+ipykernel==7.4.0

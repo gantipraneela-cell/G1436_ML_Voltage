@@ -1,6 +1,6 @@
 ﻿import logging
 import os
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +11,9 @@ import numpy as np
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("battery_voltage_api")
 
-MODELS_DIR = "models"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+PREPROC_DIR = os.path.join(BASE_DIR, "preprocessing")
 DEFAULT_EXPECTED_FEATURES = 80
 
 ModelKey = Literal[
@@ -21,6 +23,7 @@ ModelKey = Literal[
     "li_krr",
     "li_dnn",
     "li_svr",
+    "li_hybrid",
 ]
 
 MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
@@ -28,28 +31,31 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
         "dataset": "mixed",
         "algorithm": "KRR",
         "expected_features": 80,
-        "model_files": ["krr_mixed_model.pkl", "krr_model.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl"],
+        "model_files": ["krr_mixed_model.pkl", "krr_mixed.pkl", "krr_model.pkl"],
+        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["krr", "model"],
+        "metrics": {},
     },
     "mixed_dnn": {
         "dataset": "mixed",
         "algorithm": "DNN",
         "expected_features": 80,
         "model_files": ["mixed_dnn/experiment2_DNN_model.keras"],
-        "scaler_files": ["scaler_X_mixed.pkl"],
+        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["dnn", "model"],
+        "metrics": {},
     },
     "mixed_svr": {
         "dataset": "mixed",
         "algorithm": "SVR",
         "expected_features": 80,
-        "model_files": [],
-        "scaler_files": ["scaler_X_mixed.pkl"],
+        "model_files": ["svr_mixed_model.pkl", "krr_mixed_svr.pkl"],
+        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["svr", "model"],
+        "metrics": {},
     },
     "li_krr": {
         "dataset": "li_only",
@@ -59,31 +65,89 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
         "scaler_files": [],
         "use_fallback_scaler": False,
         "dict_estimator_keys": ["krr", "model"],
+        "metrics": {"r2": 0.8762, "mae": 0.2834, "rmse": 0.4844},
     },
     "li_dnn": {
         "dataset": "li_only",
         "algorithm": "DNN",
-        "expected_features": 80,
-        "model_files": [],
-        "scaler_files": [],
+        "expected_features": 645,
+        "model_files": ["li_dnn/model/model.keras"],
+        "scaler_files": ["li_dnn/model/preprocessor.pkl"],
         "use_fallback_scaler": False,
         "dict_estimator_keys": ["dnn", "model"],
+        "metrics": {},
     },
     "li_svr": {
         "dataset": "li_only",
         "algorithm": "SVR",
         "expected_features": 80,
         "model_files": ["svr_li_model.pkl", "svr_model.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl"],
+        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["svr", "model"],
+        "metrics": {},
+    },
+    "li_hybrid": {
+        "dataset": "li_only",
+        "algorithm": "SVR-HGB Hybrid",
+        "expected_features": 80,
+        "model_files": ["li_hybrid_svr_hgb.pkl", "li_hybrid.pkl"],
+        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
+        "use_fallback_scaler": True,
+        "dict_estimator_keys": ["hybrid", "model"],
+        "metrics": {"r2": 0.7034, "mae": 0.4046, "rmse": 0.5964},
     },
 }
 
 
+class DictPreprocessor:
+    """Applies imputer, feature index selection, and scaler from a dict pipeline."""
+
+    def __init__(self, prep_dict: dict[str, Any], expected_input_features: int) -> None:
+        self.imputer = prep_dict.get("imputer")
+        self.selected_indices = prep_dict.get("selected_indices")
+        self.scaler = prep_dict.get("scaler")
+        self.expected_input_features = expected_input_features
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float64)
+
+        if self.imputer is not None and hasattr(self.imputer, "transform"):
+            imp_in = getattr(self.imputer, "n_features_in_", None)
+            if imp_in is None or int(imp_in) == arr.shape[1]:
+                arr = np.asarray(self.imputer.transform(arr), dtype=np.float64)
+
+        if self.selected_indices is not None:
+            idx = np.asarray(self.selected_indices)
+            if arr.shape[1] > int(np.max(idx)):
+                arr = arr[:, idx]
+
+        if self.scaler is not None and hasattr(self.scaler, "transform"):
+            sc_in = getattr(self.scaler, "n_features_in_", None)
+            if sc_in is None or int(sc_in) == arr.shape[1]:
+                arr = np.asarray(self.scaler.transform(arr), dtype=np.float64)
+
+        return arr
+
+
+class HybridPredictor:
+    """Wraps a callable or blended SVR + HGB + optional third estimator."""
+
+    def __init__(
+        self,
+        predict_fn: Callable[[np.ndarray], np.ndarray],
+        description: str = "SVR-HGB Hybrid",
+    ) -> None:
+        self._predict_fn = predict_fn
+        self.description = description
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        return self._predict_fn(x)
+
+
 def _first_existing_path(candidates: list[str]) -> str | None:
     for fname in candidates:
-        path = os.path.join(MODELS_DIR, fname)
+        path = os.path.normpath(os.path.join(MODELS_DIR, fname))
         if os.path.exists(path):
             return path
     return None
@@ -92,6 +156,14 @@ def _first_existing_path(candidates: list[str]) -> str | None:
 def _has_expected_features(obj: Any, expected_features: int) -> bool:
     if obj is None:
         return False
+
+    if isinstance(obj, DictPreprocessor):
+        x_dummy = np.zeros((1, expected_features), dtype=np.float64)
+        try:
+            out = obj.transform(x_dummy)
+            return np.asarray(out).ndim == 2 and np.asarray(out).shape[0] == 1 and np.asarray(out).shape[1] > 0
+        except Exception:
+            return False
 
     n_in = getattr(obj, "n_features_in_", None)
     if isinstance(n_in, (int, np.integer)):
@@ -123,6 +195,47 @@ def _has_expected_features(obj: Any, expected_features: int) -> bool:
     return False
 
 
+def _build_hybrid_estimator(raw_obj: dict[str, Any]) -> HybridPredictor | None:
+    if callable(raw_obj.get("predict")):
+        return HybridPredictor(raw_obj["predict"], "custom_callable")
+
+    svr = raw_obj.get("svr")
+    hgb = raw_obj.get("hgb")
+    third = raw_obj.get("third_model") or raw_obj.get("extra")
+
+    if svr is not None and hgb is not None:
+        w_svr = float(raw_obj.get("w_svr", 0.5))
+        w_hgb = float(raw_obj.get("w_hgb", 1.0 - w_svr))
+        w_third = float(raw_obj.get("w_third", 0.0))
+
+        def _blend(x: np.ndarray) -> np.ndarray:
+            p_svr = np.asarray(svr.predict(x), dtype=np.float64).reshape(-1)
+            p_hgb = np.asarray(hgb.predict(x), dtype=np.float64).reshape(-1)
+            out = w_svr * p_svr + w_hgb * p_hgb
+            if third is not None and hasattr(third, "predict") and w_third != 0.0:
+                p_third = np.asarray(third.predict(x), dtype=np.float64).reshape(-1)
+                out = out + w_third * p_third
+            return out
+
+        return HybridPredictor(_blend, "svr_hgb_blend")
+
+    return None
+
+
+def _load_scaler_artifact(path: str, expected_features: int) -> Any:
+    loaded = joblib.load(path)
+    if isinstance(loaded, dict) and any(
+        k in loaded for k in ("imputer", "selected_indices", "scaler", "input_features")
+    ):
+        wrapper = DictPreprocessor(loaded, expected_features)
+        if _has_expected_features(wrapper, expected_features):
+            return wrapper
+        return None
+    if _has_expected_features(loaded, expected_features):
+        return loaded
+    return None
+
+
 def _extract_model_and_scaler(
     raw_obj: Any,
     dict_keys: list[str],
@@ -131,15 +244,21 @@ def _extract_model_and_scaler(
     expected_features: int,
 ):
     scaler = None
-    if use_fallback_scaler and fallback_scaler_path and os.path.exists(fallback_scaler_path):
-        candidate = joblib.load(fallback_scaler_path)
-        if _has_expected_features(candidate, expected_features):
-            scaler = candidate
+    if fallback_scaler_path and os.path.exists(fallback_scaler_path):
+        scaler = _load_scaler_artifact(fallback_scaler_path, expected_features)
+    elif use_fallback_scaler:
+        default_mixed_scaler = os.path.join(MODELS_DIR, "scaler_X_mixed.pkl")
+        if os.path.exists(default_mixed_scaler):
+            scaler = _load_scaler_artifact(default_mixed_scaler, expected_features)
 
     if isinstance(raw_obj, dict):
         if "scaler" in raw_obj and raw_obj["scaler"] is not None:
             if _has_expected_features(raw_obj["scaler"], expected_features):
                 scaler = raw_obj["scaler"]
+
+        hybrid = _build_hybrid_estimator(raw_obj)
+        if hybrid is not None:
+            return hybrid, scaler
 
         estimator = None
         for k in dict_keys:
@@ -175,6 +294,7 @@ def load_all_models() -> dict[ModelKey, dict[str, Any]]:
             "loaded": False,
             "model_path": model_path,
             "scaler_path": scaler_path,
+            "metrics": spec.get("metrics", {}),
             "model": None,
             "scaler": None,
             "error": None,
@@ -200,7 +320,14 @@ def load_all_models() -> dict[ModelKey, dict[str, Any]]:
                 registry[key] = entry
                 continue
 
-            if not _has_expected_features(estimator, expected_features):
+            if scaler is not None:
+                x_probe = scaler.transform(np.zeros((1, expected_features), dtype=np.float64))
+                probe_out = estimator.predict(x_probe)
+                if np.asarray(probe_out).size < 1:
+                    entry["error"] = f"Model in '{model_path}' returned empty prediction."
+                    registry[key] = entry
+                    continue
+            elif not _has_expected_features(estimator, expected_features):
                 entry["error"] = (
                     f"Model in '{model_path}' does not accept {expected_features} features."
                 )
@@ -227,7 +354,7 @@ def load_all_models() -> dict[ModelKey, dict[str, Any]]:
 
 app = FastAPI(
     title="Metal-Ion Battery Voltage Prediction API",
-    version="2.2.0",
+    version="2.3.0",
 )
 
 app.add_middleware(
@@ -244,12 +371,12 @@ MODEL_REGISTRY = load_all_models()
 class PredictionRequest(BaseModel):
     model: ModelKey = Field(
         default="mixed_krr",
-        description="Target model key: mixed_krr, mixed_dnn, mixed_svr, li_krr, li_dnn, li_svr",
+        description="Target model key: mixed_krr, mixed_dnn, mixed_svr, li_krr, li_dnn, li_svr, li_hybrid",
     )
     features: list[float] = Field(
         ...,
         min_length=1,
-        description="Input feature vector matching the selected model's expected_features (80 for most models, 179 for li_krr).",
+        description="Input feature vector matching the selected model's expected_features.",
     )
 
 
@@ -263,7 +390,7 @@ class PredictionResponse(BaseModel):
 
 @app.get("/")
 def root():
-    return {"message": "Metal-Ion Battery Voltage Prediction API", "version": "2.2.0"}
+    return {"message": "Metal-Ion Battery Voltage Prediction API", "version": "2.3.0"}
 
 
 @app.get("/health")
@@ -277,6 +404,7 @@ def health():
 
 
 @app.get("/models")
+@app.get("/api/metrics")
 def get_models():
     return {
         k: {
@@ -286,6 +414,7 @@ def get_models():
             "loaded": v["loaded"],
             "model_path": v["model_path"],
             "scaler_path": v["scaler_path"],
+            "metrics": v["metrics"],
             "error": v["error"],
         }
         for k, v in MODEL_REGISTRY.items()
@@ -293,6 +422,7 @@ def get_models():
 
 
 @app.post("/predict", response_model=PredictionResponse)
+@app.post("/api/predict", response_model=PredictionResponse)
 def predict(payload: PredictionRequest):
     entry = MODEL_REGISTRY[payload.model]
     if not entry["loaded"] or entry["model"] is None:

@@ -30,11 +30,11 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
     "mixed_krr": {
         "dataset": "mixed",
         "algorithm": "KRR",
-        "expected_features": 80,
-        "model_files": ["krr_mixed_model.pkl", "krr_mixed.pkl", "krr_model.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
-        "use_fallback_scaler": True,
-        "dict_estimator_keys": ["krr", "model"],
+        "expected_features": 100,
+        "model_files": ["mixed_krr_pipeline.joblib", "krr_mixed_model.pkl", "krr_mixed.pkl", "krr_model.pkl"],
+        "scaler_files": [],
+        "use_fallback_scaler": False,
+        "dict_estimator_keys": ["krr", "pipeline", "model"],
         "metrics": {},
     },
     "mixed_dnn": {
@@ -42,7 +42,7 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
         "algorithm": "DNN",
         "expected_features": 80,
         "model_files": ["mixed_dnn/experiment2_DNN_model.keras"],
-        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
+        "scaler_files": ["../preprocessing/mixed_scaler.pkl", "scaler_X_mixed.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["dnn", "model"],
         "metrics": {},
@@ -50,10 +50,10 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
     "mixed_svr": {
         "dataset": "mixed",
         "algorithm": "SVR",
-        "expected_features": 80,
-        "model_files": ["svr_mixed_model.pkl", "krr_mixed_svr.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
-        "use_fallback_scaler": True,
+        "expected_features": 117,
+        "model_files": ["svr_best_model.pkl", "svr_mixed_model.pkl", "svr_model.pkl"],
+        "scaler_files": [],
+        "use_fallback_scaler": False,
         "dict_estimator_keys": ["svr", "model"],
         "metrics": {},
     },
@@ -61,7 +61,7 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
         "dataset": "li_only",
         "algorithm": "KRR",
         "expected_features": 179,
-        "model_files": ["krr_li_only.pkl"],
+        "model_files": ["krr_li_only.pkl", "krr_li_only_model.pkl"],
         "scaler_files": [],
         "use_fallback_scaler": False,
         "dict_estimator_keys": ["krr", "model"],
@@ -81,8 +81,8 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
         "dataset": "li_only",
         "algorithm": "SVR",
         "expected_features": 80,
-        "model_files": ["svr_li_model.pkl", "svr_model.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
+        "model_files": ["svr_li_model.pkl", "svr_li_only.pkl", "svr_model.pkl"],
+        "scaler_files": ["../preprocessing/mixed_scaler.pkl", "scaler_X_mixed.pkl"],
         "use_fallback_scaler": True,
         "dict_estimator_keys": ["svr", "model"],
         "metrics": {},
@@ -90,10 +90,14 @@ MODEL_SPECS: dict[ModelKey, dict[str, Any]] = {
     "li_hybrid": {
         "dataset": "li_only",
         "algorithm": "SVR-HGB Hybrid",
-        "expected_features": 80,
-        "model_files": ["li_hybrid_svr_hgb.pkl", "li_hybrid.pkl"],
-        "scaler_files": ["scaler_X_mixed.pkl", "../preprocessing/mixed_scaler.pkl"],
-        "use_fallback_scaler": True,
+        "expected_features": 148,
+        "model_files": [
+            "../data/preprocessed/li_v2_svr_hgb_hybrid_07034.joblib",
+            "li_hybrid_svr_hgb.pkl",
+            "li_hybrid.pkl",
+        ],
+        "scaler_files": [],
+        "use_fallback_scaler": False,
         "dict_estimator_keys": ["hybrid", "model"],
         "metrics": {"r2": 0.7034, "mae": 0.4046, "rmse": 0.5964},
     },
@@ -131,7 +135,7 @@ class DictPreprocessor:
 
 
 class HybridPredictor:
-    """Wraps a callable or blended SVR + HGB + optional third estimator."""
+    """Wraps a callable or blended SVR + HGB (+ optional hgb_low) predictor."""
 
     def __init__(
         self,
@@ -201,17 +205,24 @@ def _build_hybrid_estimator(raw_obj: dict[str, Any]) -> HybridPredictor | None:
 
     svr = raw_obj.get("svr")
     hgb = raw_obj.get("hgb")
+    hgb_low = raw_obj.get("hgb_low")
     third = raw_obj.get("third_model") or raw_obj.get("extra")
 
     if svr is not None and hgb is not None:
-        w_svr = float(raw_obj.get("w_svr", 0.5))
-        w_hgb = float(raw_obj.get("w_hgb", 1.0 - w_svr))
+        w_svr = float(raw_obj.get("svr_weight", raw_obj.get("w_svr", 0.7)))
+        w_hgb = float(raw_obj.get("hgb_weight", raw_obj.get("w_hgb", 1.0 - w_svr)))
         w_third = float(raw_obj.get("w_third", 0.0))
+        threshold = raw_obj.get("low_voltage_threshold")
 
         def _blend(x: np.ndarray) -> np.ndarray:
             p_svr = np.asarray(svr.predict(x), dtype=np.float64).reshape(-1)
             p_hgb = np.asarray(hgb.predict(x), dtype=np.float64).reshape(-1)
             out = w_svr * p_svr + w_hgb * p_hgb
+            if hgb_low is not None and hasattr(hgb_low, "predict") and threshold is not None:
+                p_low = np.asarray(hgb_low.predict(x), dtype=np.float64).reshape(-1)
+                mask = out < float(threshold)
+                if np.any(mask):
+                    out = np.where(mask, 0.5 * out + 0.5 * p_low, out)
             if third is not None and hasattr(third, "predict") and w_third != 0.0:
                 p_third = np.asarray(third.predict(x), dtype=np.float64).reshape(-1)
                 out = out + w_third * p_third
@@ -247,9 +258,14 @@ def _extract_model_and_scaler(
     if fallback_scaler_path and os.path.exists(fallback_scaler_path):
         scaler = _load_scaler_artifact(fallback_scaler_path, expected_features)
     elif use_fallback_scaler:
-        default_mixed_scaler = os.path.join(MODELS_DIR, "scaler_X_mixed.pkl")
-        if os.path.exists(default_mixed_scaler):
-            scaler = _load_scaler_artifact(default_mixed_scaler, expected_features)
+        for candidate_path in (
+            os.path.join(PREPROC_DIR, "mixed_scaler.pkl"),
+            os.path.join(MODELS_DIR, "scaler_X_mixed.pkl"),
+        ):
+            if os.path.exists(candidate_path):
+                scaler = _load_scaler_artifact(candidate_path, expected_features)
+                if scaler is not None:
+                    break
 
     if isinstance(raw_obj, dict):
         if "scaler" in raw_obj and raw_obj["scaler"] is not None:

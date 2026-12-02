@@ -1,0 +1,6 @@
+models/
+
+__pycache__/
+*.py[cod]
+*.bak
+.pytest_cache/
